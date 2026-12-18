@@ -1,4 +1,4 @@
-"""Self-check for die_inspector manifest, F-beta threshold calibration, and notebook JSON."""
+"""Self-check for die_inspector v3 manifest, threshold calibration, and notebook JSON."""
 
 import json
 import sys
@@ -28,7 +28,6 @@ def main() -> None:
     assert report["clean_good_count"] == 52
     assert report["clean_ng_count"] == 19
 
-    # Verify threshold calibration does not collapse to 0.009 due to a single hard NG outlier
     y_true = [0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1]
     y_prob = [0.05, 0.08, 0.12, 0.15, 0.18, 0.20, 0.009, 0.72, 0.80, 0.88, 0.95]
     thresh = die_inspector._calibrate_threshold(
@@ -38,8 +37,10 @@ def main() -> None:
     print(f"Calibrated threshold unit check passed: {thresh}")
 
     nb_path = ROOT / "die_discolor_train.ipynb"
-    nb = json.loads(nb_path.read_text(encoding="utf-8"))
-    assert nb.get("nbformat") == 4 and len(nb.get("cells", [])) >= 7, "Invalid notebook structure"
+    nb_raw = nb_path.read_text(encoding="utf-8")
+    nb = json.loads(nb_raw)
+    assert nb.get("nbformat") == 4 and len(nb.get("cells", [])) >= 8, "Invalid notebook structure"
+    assert "train_aoi_v3" in nb_raw and "DieAOIInspector" in nb_raw, "Notebook missing v3 calls"
     print("ALL SELF-CHECKS PASSED.")
 
 
