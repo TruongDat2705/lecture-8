@@ -1,0 +1,5 @@
+die_discolor_bundle.zip
+__pycache__/
+*.pyc
+checkpoints*/
+rejected_NG/
