@@ -1,4 +1,4 @@
-"""Self-check for die_inspector manifest deduplication and notebook JSON validity."""
+"""Self-check for die_inspector manifest, F-beta threshold calibration, and notebook JSON."""
 
 import json
 import sys
@@ -27,6 +27,15 @@ def main() -> None:
     assert len(good_hashes & ng_hashes) == 0, "Found overlapping SHA-256 hashes in clean manifest!"
     assert report["clean_good_count"] == 52
     assert report["clean_ng_count"] == 19
+
+    # Verify threshold calibration does not collapse to 0.009 due to a single hard NG outlier
+    y_true = [0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1]
+    y_prob = [0.05, 0.08, 0.12, 0.15, 0.18, 0.20, 0.009, 0.72, 0.80, 0.88, 0.95]
+    thresh = die_inspector._calibrate_threshold(
+        y_true, y_prob, min_threshold=0.25, max_threshold=0.90, beta=1.2
+    )
+    assert 0.25 <= thresh <= 0.72, f"Threshold out of expected range: {thresh}"
+    print(f"Calibrated threshold unit check passed: {thresh}")
 
     nb_path = ROOT / "die_discolor_train.ipynb"
     nb = json.loads(nb_path.read_text(encoding="utf-8"))

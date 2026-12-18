@@ -13,6 +13,21 @@ from typing import Any, Sequence
 DEFAULT_EXCLUDE_FILES = {"IMG_20260915_152857.jpg"}
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff"}
 
+# Search windows and calibrated fallback boxes inside canonical portrait FOV (W, H)
+_DIE_SEARCH_FRACS: dict[str, tuple[float, float, float, float]] = {
+    "TL": (0.04, 0.05, 0.48, 0.44),
+    "TR": (0.52, 0.05, 0.96, 0.44),
+    "BL": (0.00, 0.50, 0.44, 0.88),
+    "BR": (0.56, 0.50, 1.00, 0.88),
+}
+_DIE_FALLBACK_FRACS: dict[str, tuple[float, float, float, float]] = {
+    "TL": (0.09, 0.08, 0.42, 0.33),
+    "TR": (0.57, 0.08, 0.90, 0.33),
+    "BL": (0.03, 0.56, 0.36, 0.81),
+    "BR": (0.63, 0.56, 0.96, 0.81),
+}
+DIE_ORDER = ("TL", "TR", "BL", "BR")
+
 
 def sha256_file(path: str | Path) -> str:
     """Compute SHA-256 hex digest for a file."""
@@ -65,9 +80,7 @@ def audit_and_build_manifest(
         ng_hashes.setdefault(sha256_file(p), []).append(p)
 
     conflict_hashes = set(good_hashes.keys()) & set(ng_hashes.keys())
-    conflict_names = sorted(
-        good_hashes[h][0].name for h in conflict_hashes
-    )
+    conflict_names = sorted(good_hashes[h][0].name for h in conflict_hashes)
 
     records: list[dict[str, Any]] = []
     seen_hashes: set[str] = set()
@@ -105,7 +118,7 @@ def audit_and_build_manifest(
     return records, report
 
 
-def canonicalize_and_crop_fov(img_bgr: Any, inset_ratio: float = 0.04) -> Any:
+def canonicalize_and_crop_fov(img_bgr: Any, inset_ratio: float = 0.015) -> Any:
     """Rotate landscape microscope photos to portrait and crop tightly to the FOV."""
     import cv2
     import numpy as np
@@ -116,7 +129,7 @@ def canonicalize_and_crop_fov(img_bgr: Any, inset_ratio: float = 0.04) -> Any:
         h, w = img_bgr.shape[:2]
 
     gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
-    # Remove thin edge markings (e.g. pen marks on black bezel) before finding FOV
+    # Morphological opening strips thin pen marks on the black bezel before finding FOV
     mask = (gray > 35).astype(np.uint8) * 255
     k = max(15, (min(h, w) // 60) | 1)
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
@@ -142,16 +155,153 @@ def canonicalize_and_crop_fov(img_bgr: Any, inset_ratio: float = 0.04) -> Any:
     return img_bgr[y1:y2, x1:x2]
 
 
-def preprocess_image_rgb(image_path: str | Path, img_size: int = 512) -> Any:
-    """Read, canonicalize, crop FOV, and resize an image to RGB uint8."""
+def detect_4_die_boxes(
+    fov_bgr: Any,
+) -> tuple[dict[str, tuple[int, int, int, int]], dict[str, bool]]:
+    """Detect the 4 rectangular silicon dies (TL, TR, BL, BR) inside the FOV crop."""
+    import cv2
+    import numpy as np
+
+    h, w = fov_bgr.shape[:2]
+    boxes: dict[str, tuple[int, int, int, int]] = {}
+    used_fallback: dict[str, bool] = {}
+
+    for name in DIE_ORDER:
+        fx1, fy1, fx2, fy2 = _DIE_SEARCH_FRACS[name]
+        qx1, qy1 = max(0, int(round(fx1 * w))), max(0, int(round(fy1 * h)))
+        qx2, qy2 = min(w, int(round(fx2 * w))), min(h, int(round(fy2 * h)))
+        roi = fov_bgr[qy1:qy2, qx1:qx2]
+        quad_area = max(1, (qx2 - qx1) * (qy2 - qy1))
+
+        detected_box: tuple[int, int, int, int] | None = None
+        if roi.size > 0:
+            gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+            med = cv2.medianBlur(gray, 7)
+            tex = cv2.GaussianBlur(cv2.absdiff(gray, med), (9, 9), 0)
+            tex_thresh = max(12.0, float(np.percentile(tex, 65)))
+
+            b_ch, _g_ch, r_ch = cv2.split(roi)
+            non_copper = (r_ch.astype(np.int16) - b_ch.astype(np.int16)) < 32
+            die_mask = ((gray > 105) & (tex <= tex_thresh) & non_copper).astype(np.uint8) * 255
+
+            k_close = cv2.getStructuringElement(cv2.MORPH_RECT, (11, 11))
+            k_open = cv2.getStructuringElement(cv2.MORPH_RECT, (9, 9))
+            die_mask = cv2.morphologyEx(die_mask, cv2.MORPH_CLOSE, k_close)
+            die_mask = cv2.morphologyEx(die_mask, cv2.MORPH_OPEN, k_open)
+
+            contours, _ = cv2.findContours(die_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            if contours:
+                largest = max(contours, key=cv2.contourArea)
+                bx, by, bw, bh = cv2.boundingRect(largest)
+                aspect = bw / max(1, bh)
+                if 1.2 <= aspect <= 2.35 and (bw * bh) >= 0.12 * quad_area:
+                    inset_x = int(round(bw * 0.02))
+                    inset_y = int(round(bh * 0.02))
+                    x1 = max(0, qx1 + bx + inset_x)
+                    y1 = max(0, qy1 + by + inset_y)
+                    x2 = min(w, qx1 + bx + bw - inset_x)
+                    y2 = min(h, qy1 + by + bh - inset_y)
+                    if x2 > x1 + 10 and y2 > y1 + 10:
+                        detected_box = (x1, y1, x2, y2)
+
+        if detected_box is not None:
+            boxes[name] = detected_box
+            used_fallback[name] = False
+        else:
+            bx1, by1, bx2, by2 = _DIE_FALLBACK_FRACS[name]
+            boxes[name] = (
+                max(0, int(round(bx1 * w))),
+                max(0, int(round(by1 * h))),
+                min(w, int(round(bx2 * w))),
+                min(h, int(round(by2 * h))),
+            )
+            used_fallback[name] = True
+
+    return boxes, used_fallback
+
+
+def extract_4die_collage_rgb(img_bgr: Any, img_size: int = 512) -> Any:
+    """Extract the 4 silicon dies and tile them into a 2x2 die-only RGB collage."""
+    import cv2
+    import numpy as np
+
+    fov_bgr = canonicalize_and_crop_fov(img_bgr)
+    boxes, _ = detect_4_die_boxes(fov_bgr)
+    tile = img_size // 2
+    canvas = np.zeros((tile * 2, tile * 2, 3), dtype=np.uint8)
+
+    offsets = {
+        "TL": (0, 0),
+        "TR": (tile, 0),
+        "BL": (0, tile),
+        "BR": (tile, tile),
+    }
+    for name in DIE_ORDER:
+        x1, y1, x2, y2 = boxes[name]
+        crop = fov_bgr[y1:y2, x1:x2]
+        resized = cv2.resize(crop, (tile, tile), interpolation=cv2.INTER_AREA)
+        rgb_tile = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
+        ox, oy = offsets[name]
+        canvas[oy : oy + tile, ox : ox + tile] = rgb_tile
+
+    if canvas.shape[0] != img_size or canvas.shape[1] != img_size:
+        canvas = cv2.resize(canvas, (img_size, img_size), interpolation=cv2.INTER_AREA)
+    return canvas
+
+
+def visualize_die_detection(
+    image_path: str | Path,
+    img_size: int = 512,
+) -> tuple[Any, Any, dict[str, bool]]:
+    """Return (FOV RGB with 4 green die boxes, 2x2 die collage RGB, fallback flags)."""
     import cv2
 
     img_bgr = cv2.imread(str(image_path), cv2.IMREAD_COLOR)
     if img_bgr is None:
         raise ValueError(f"Could not read image: {image_path}")
-    cropped = canonicalize_and_crop_fov(img_bgr)
-    resized = cv2.resize(cropped, (img_size, img_size), interpolation=cv2.INTER_AREA)
-    return cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
+    fov_bgr = canonicalize_and_crop_fov(img_bgr)
+    boxes, used_fallback = detect_4_die_boxes(fov_bgr)
+
+    annotated = fov_bgr.copy()
+    thickness = max(3, min(annotated.shape[:2]) // 250)
+    font_scale = max(0.8, min(annotated.shape[:2]) / 1200.0)
+    for name in DIE_ORDER:
+        x1, y1, x2, y2 = boxes[name]
+        cv2.rectangle(annotated, (x1, y1), (x2, y2), (0, 255, 0), thickness)
+        cv2.putText(
+            annotated,
+            name,
+            (x1 + 8, max(28, y1 + 32)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            font_scale,
+            (0, 255, 0),
+            max(2, thickness - 1),
+            cv2.LINE_AA,
+        )
+
+    fov_boxed_rgb = cv2.cvtColor(annotated, cv2.COLOR_BGR2RGB)
+    collage_rgb = extract_4die_collage_rgb(img_bgr, img_size=img_size)
+    return fov_boxed_rgb, collage_rgb, used_fallback
+
+
+def preprocess_image_rgb(
+    image_path: str | Path,
+    img_size: int = 512,
+    mode: str = "die_collage",
+) -> Any:
+    """Read, canonicalize, and preprocess an image to RGB uint8."""
+    import cv2
+
+    img_bgr = cv2.imread(str(image_path), cv2.IMREAD_COLOR)
+    if img_bgr is None:
+        raise ValueError(f"Could not read image: {image_path}")
+    if mode == "die_collage":
+        return extract_4die_collage_rgb(img_bgr, img_size=img_size)
+    if mode == "full_fov":
+        cropped = canonicalize_and_crop_fov(img_bgr)
+        resized = cv2.resize(cropped, (img_size, img_size), interpolation=cv2.INTER_AREA)
+        return cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
+    raise ValueError(f"Unknown preprocess mode: {mode}")
 
 
 def _normalize_rgb(img_rgb: Any) -> Any:
@@ -166,23 +316,27 @@ def _normalize_rgb(img_rgb: Any) -> Any:
 
 
 def _augment_geometric(img_rgb: Any, rng: random.Random) -> Any:
-    """Apply subtle geometric-only augmentations (never alter color/hue/contrast)."""
+    """Apply subtle per-die affine jitter without flipping or altering colors."""
     import cv2
 
-    if rng.random() < 0.5:
-        img_rgb = cv2.flip(img_rgb, 1)
-
-    h, w = img_rgb.shape[:2]
-    angle = rng.uniform(-5.0, 5.0)
-    scale = rng.uniform(0.96, 1.04)
-    tx = rng.uniform(-0.02, 0.02) * w
-    ty = rng.uniform(-0.02, 0.02) * h
-    mat = cv2.getRotationMatrix2D((w / 2.0, h / 2.0), angle, scale)
-    mat[0, 2] += tx
-    mat[1, 2] += ty
-    return cv2.warpAffine(
-        img_rgb, mat, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101
-    )
+    out = img_rgb.copy()
+    h, w = out.shape[:2]
+    half_h, half_w = h // 2, w // 2
+    for qy in (0, half_h):
+        for qx in (0, half_w):
+            tile = out[qy : qy + half_h, qx : qx + half_w]
+            th, tw = tile.shape[:2]
+            angle = rng.uniform(-3.0, 3.0)
+            scale = rng.uniform(0.97, 1.03)
+            tx = rng.uniform(-0.025, 0.025) * tw
+            ty = rng.uniform(-0.025, 0.025) * th
+            mat = cv2.getRotationMatrix2D((tw / 2.0, th / 2.0), angle, scale)
+            mat[0, 2] += tx
+            mat[1, 2] += ty
+            out[qy : qy + half_h, qx : qx + half_w] = cv2.warpAffine(
+                tile, mat, (tw, th), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101
+            )
+    return out
 
 
 def _set_seed(seed: int) -> None:
@@ -199,39 +353,79 @@ def _set_seed(seed: int) -> None:
 def _calibrate_threshold(
     y_true: Sequence[int],
     y_prob: Sequence[float],
-    target_ng_recall: float = 0.95,
+    min_threshold: float = 0.25,
+    max_threshold: float = 0.90,
+    beta: float = 1.2,
 ) -> float:
-    """Pick the highest threshold achieving at least target_ng_recall (maximizes precision)."""
-    import numpy as np
+    """Pick F-beta optimal threshold clamped to [min_threshold, max_threshold]."""
+    if min_threshold > max_threshold:
+        raise ValueError("min_threshold must be <= max_threshold")
 
-    y_arr = np.asarray(y_true)
-    p_arr = np.asarray(y_prob)
-    pos_count = max(1, int((y_arr == 1).sum()))
+    y_list = [int(v) for v in y_true]
+    p_list = [float(v) for v in y_prob]
+    pos_count = max(1, sum(1 for y in y_list if y == 1))
 
-    best_thresh = 0.5
-    best_f1 = -1.0
-    found_target = False
+    grid = [min_threshold + i * (max_threshold - min_threshold) / 65.0 for i in range(66)]
+    in_range_probs = [p for p in p_list if min_threshold <= p <= max_threshold]
+    candidates = sorted({round(v, 6) for v in (grid + in_range_probs)})
 
-    candidates = np.unique(np.concatenate([p_arr, np.linspace(0.05, 0.95, 91)]))
-    for thresh in sorted(candidates, reverse=True):
-        preds = (p_arr >= thresh).astype(int)
-        tp = int(((preds == 1) & (y_arr == 1)).sum())
-        fp = int(((preds == 1) & (y_arr == 0)).sum())
-        fn = pos_count - tp
+    beta_sq = beta * beta
+    best_score = -1.0
+    tied_thresholds: list[float] = []
+
+    for thresh in candidates:
+        tp = sum(1 for y, p in zip(y_list, p_list) if y == 1 and p >= thresh)
+        fp = sum(1 for y, p in zip(y_list, p_list) if y == 0 and p >= thresh)
         recall = tp / pos_count
         precision = tp / max(1, tp + fp)
-        f1 = (2 * precision * recall) / max(1e-8, precision + recall)
+        denom = beta_sq * precision + recall
+        f_beta = ((1.0 + beta_sq) * precision * recall / denom) if denom > 0.0 else 0.0
 
-        if recall >= target_ng_recall:
-            if not found_target or f1 > best_f1:
-                found_target = True
-                best_f1 = f1
-                best_thresh = float(thresh)
-        elif not found_target and f1 > best_f1:
-            best_f1 = f1
-            best_thresh = float(thresh)
+        if f_beta > best_score + 1e-9:
+            best_score = f_beta
+            tied_thresholds = [thresh]
+        elif abs(f_beta - best_score) <= 1e-9:
+            tied_thresholds.append(thresh)
 
-    return round(best_thresh, 4)
+    chosen = sum(tied_thresholds) / max(1, len(tied_thresholds))
+    return round(min(max_threshold, max(min_threshold, chosen)), 4)
+
+
+def summarize_thresholds(
+    y_true: Sequence[int],
+    y_prob: Sequence[float],
+    thresholds: Sequence[float] = (0.25, 0.35, 0.45, 0.50, 0.60, 0.70),
+) -> list[dict[str, Any]]:
+    """Compute and print a tradeoff table across candidate NG thresholds."""
+    y_list = [int(v) for v in y_true]
+    p_list = [float(v) for v in y_prob]
+    n_pos = max(1, sum(1 for y in y_list if y == 1))
+    n_neg = max(1, sum(1 for y in y_list if y == 0))
+
+    rows: list[dict[str, Any]] = []
+    print("\nThreshold Tradeoff Table:")
+    print("  Thresh | NG_Recall | GOOD_Spec | FP | FN |   F1")
+    for thresh in thresholds:
+        tp = sum(1 for y, p in zip(y_list, p_list) if y == 1 and p >= thresh)
+        fp = sum(1 for y, p in zip(y_list, p_list) if y == 0 and p >= thresh)
+        fn = sum(1 for y, p in zip(y_list, p_list) if y == 1 and p < thresh)
+        tn = sum(1 for y, p in zip(y_list, p_list) if y == 0 and p < thresh)
+        rec = tp / n_pos
+        spec = tn / n_neg
+        prec = tp / max(1, tp + fp)
+        f1 = (2 * prec * rec / (prec + rec)) if (prec + rec) > 0 else 0.0
+        rows.append(
+            {
+                "threshold": thresh,
+                "ng_recall": rec,
+                "good_spec": spec,
+                "fp": fp,
+                "fn": fn,
+                "f1": f1,
+            }
+        )
+        print(f"  {thresh:6.2f} |   {rec:6.3f}  |   {spec:6.3f}  | {fp:2d} | {fn:2d} | {f1:.3f}")
+    return rows
 
 
 def train_kfold(
@@ -244,9 +438,12 @@ def train_kfold(
     lr: float = 1e-4,
     n_splits: int = 5,
     seed: int = 42,
-    target_ng_recall: float = 0.95,
+    preprocess_mode: str = "die_collage",
+    min_threshold: float = 0.25,
+    max_threshold: float = 0.90,
+    beta: float = 1.2,
 ) -> dict[str, Any]:
-    """Train 5-fold stratified ConvNeXt classifier with AMP and OOF threshold calibration."""
+    """Train 5-fold stratified ConvNeXt classifier on 4-die ROI collages."""
     import numpy as np
     import timm
     import torch
@@ -259,7 +456,10 @@ def train_kfold(
             self.items = items
             self.train = train
             self.rng = random.Random(fold_seed)
-            self.cache = [preprocess_image_rgb(it["path"], img_size) for it in items]
+            self.cache = [
+                preprocess_image_rgb(it["path"], img_size, mode=preprocess_mode)
+                for it in items
+            ]
 
         def __len__(self) -> int:
             return len(self.items)
@@ -324,7 +524,7 @@ def train_kfold(
         ckpt_path = out_path / f"best_fold{fold}.pt"
         train_losses, val_losses = [], []
 
-        for epoch in range(epochs):
+        for _epoch in range(epochs):
             model.train()
             running_loss = 0.0
             for xb, yb in train_loader:
@@ -362,7 +562,6 @@ def train_kfold(
             except ValueError:
                 auroc = 0.5
 
-            # Prefer high AUROC, tie-break with negative validation loss
             score = auroc - 0.01 * val_losses[-1]
             if score > best_score:
                 best_score = score
@@ -382,34 +581,64 @@ def train_kfold(
         print(f"[Fold {fold}] Best Val AUROC = {fold_auroc:.4f} -> saved {ckpt_path.name}")
 
     oof_auroc = float(roc_auc_score(labels, oof_probs))
-    threshold = _calibrate_threshold(labels.tolist(), oof_probs.tolist(), target_ng_recall)
+    threshold = _calibrate_threshold(
+        labels.tolist(),
+        oof_probs.tolist(),
+        min_threshold=min_threshold,
+        max_threshold=max_threshold,
+        beta=beta,
+    )
     oof_preds = (oof_probs >= threshold).astype(int)
     cm = confusion_matrix(labels, oof_preds).tolist()
     cls_report = classification_report(
         labels, oof_preds, target_names=["GOOD", "NG"], digits=4, zero_division=0
     )
 
+    fn_errors = [
+        {"filename": records[i]["filename"], "oof_prob": float(oof_probs[i])}
+        for i in range(len(records))
+        if labels[i] == 1 and oof_preds[i] == 0
+    ]
+    fp_errors = [
+        {"filename": records[i]["filename"], "oof_prob": float(oof_probs[i])}
+        for i in range(len(records))
+        if labels[i] == 0 and oof_preds[i] == 1
+    ]
+
     metadata = {
+        "version": 2,
         "model_name": model_name,
+        "preprocess_mode": preprocess_mode,
         "img_size": img_size,
         "n_splits": n_splits,
         "threshold": threshold,
-        "target_ng_recall": target_ng_recall,
+        "min_threshold": min_threshold,
+        "max_threshold": max_threshold,
+        "beta": beta,
         "oof_auroc": oof_auroc,
         "confusion_matrix": cm,
         "fold_aurocs": [f["auroc"] for f in fold_histories],
     }
     (out_path / "metadata.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
 
-    print(f"\nOOF AUROC: {oof_auroc:.4f} | Calibrated NG Threshold: {threshold:.4f}")
+    print(f"\nOOF AUROC: {oof_auroc:.4f} | Calibrated NG Threshold (F-{beta}): {threshold:.4f}")
     print("Confusion Matrix [[TN, FP], [FN, TP]]:", cm)
     print(cls_report)
+    summarize_thresholds(labels.tolist(), oof_probs.tolist())
+
+    print(f"\nOOF Missed NG (FN={len(fn_errors)}):")
+    for err in sorted(fn_errors, key=lambda e: e["oof_prob"]):
+        print(f"  - {err['filename']}: NG_prob={err['oof_prob']:.4f}")
+    print(f"OOF False-Alarm GOOD (FP={len(fp_errors)}):")
+    for err in sorted(fp_errors, key=lambda e: -e["oof_prob"]):
+        print(f"  - {err['filename']}: NG_prob={err['oof_prob']:.4f}")
 
     return {
         "metadata": metadata,
         "oof_probs": oof_probs,
         "oof_labels": labels,
         "fold_histories": fold_histories,
+        "oof_errors": {"fn": fn_errors, "fp": fp_errors},
         "records": records,
     }
 
@@ -428,6 +657,7 @@ class DieInspector:
 
         self.metadata = json.loads(meta_path.read_text(encoding="utf-8"))
         self.model_name = self.metadata["model_name"]
+        self.preprocess_mode = self.metadata.get("preprocess_mode", "die_collage")
         self.img_size = int(self.metadata["img_size"])
         self.default_threshold = float(self.metadata["threshold"])
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -448,7 +678,7 @@ class DieInspector:
         import torch
 
         thresh = self.default_threshold if threshold is None else float(threshold)
-        rgb = preprocess_image_rgb(image_path, self.img_size)
+        rgb = preprocess_image_rgb(image_path, self.img_size, mode=self.preprocess_mode)
         x = _normalize_rgb(rgb).unsqueeze(0).to(self.device)
 
         probs = []
@@ -504,7 +734,7 @@ class DieInspector:
         return results
 
     def compute_gradcam(self, image_path: str | Path) -> tuple[Any, dict[str, Any]]:
-        """Compute Grad-CAM overlay on fold-0 model to highlight discolored die areas."""
+        """Compute Grad-CAM overlay and rank suspect die quadrants (TL/TR/BL/BR)."""
         import cv2
         import numpy as np
         import torch
@@ -530,18 +760,27 @@ class DieInspector:
         )
 
         try:
-            rgb = preprocess_image_rgb(image_path, self.img_size)
+            rgb = preprocess_image_rgb(image_path, self.img_size, mode=self.preprocess_mode)
             x = _normalize_rgb(rgb).unsqueeze(0).to(self.device).requires_grad_(True)
             model.zero_grad(set_to_none=True)
             logit = model(x)
             logit.backward()
 
-            act = activations[0][0]  # [C, H, W]
-            grad = gradients[0][0]   # [C, H, W]
+            act = activations[0][0]
+            grad = gradients[0][0]
             weights = grad.mean(dim=(1, 2), keepdim=True)
             cam = torch.relu((weights * act).sum(dim=0)).cpu().numpy()
             cam = (cam - cam.min()) / (cam.max() - cam.min() + 1e-8)
             cam_resized = cv2.resize(cam, (self.img_size, self.img_size))
+
+            half = self.img_size // 2
+            die_scores = {
+                "TL": float(cam_resized[:half, :half].mean()),
+                "TR": float(cam_resized[:half, half:].mean()),
+                "BL": float(cam_resized[half:, :half].mean()),
+                "BR": float(cam_resized[half:, half:].mean()),
+            }
+            top_suspect_die = max(die_scores, key=die_scores.get)
 
             heatmap = cv2.applyColorMap(np.uint8(255 * cam_resized), cv2.COLORMAP_JET)
             heatmap_rgb = cv2.cvtColor(heatmap, cv2.COLOR_BGR2RGB)
@@ -551,4 +790,6 @@ class DieInspector:
             bwd_handle.remove()
 
         pred = self.predict(image_path)
+        pred["die_scores"] = die_scores
+        pred["top_suspect_die"] = top_suspect_die
         return overlay, pred
