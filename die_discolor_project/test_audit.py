@@ -1,4 +1,4 @@
-"""Self-check for die_inspector v3 manifest, threshold calibration, and notebook JSON."""
+"""Self-check for die_inspector v4 manifest, threshold calibration, and notebook JSON."""
 
 import json
 import sys
@@ -40,7 +40,7 @@ def main() -> None:
     nb_raw = nb_path.read_text(encoding="utf-8")
     nb = json.loads(nb_raw)
     assert nb.get("nbformat") == 4 and len(nb.get("cells", [])) >= 8, "Invalid notebook structure"
-    assert "train_aoi_v3" in nb_raw and "DieAOIInspector" in nb_raw, "Notebook missing v3 calls"
+    assert "train_aoi_v4" in nb_raw and "DieAOIInspector" in nb_raw, "Notebook missing v4 calls"
     print("ALL SELF-CHECKS PASSED.")
 
 

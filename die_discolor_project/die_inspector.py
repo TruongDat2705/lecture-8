@@ -159,10 +159,71 @@ def canonicalize_and_crop_fov(img_bgr: Any, inset_ratio: float = 0.015) -> Any:
     return img_bgr[y1:y2, x1:x2]
 
 
+def _longest_true_span(flags: Any) -> tuple[int, int] | None:
+    best_start, best_len = -1, 0
+    cur_start, cur_len = -1, 0
+    for idx, val in enumerate(flags):
+        if val:
+            if cur_len == 0:
+                cur_start = idx
+            cur_len += 1
+            if cur_len > best_len:
+                best_start, best_len = cur_start, cur_len
+        else:
+            cur_len = 0
+    if best_len <= 0:
+        return None
+    return best_start, best_start + best_len
+
+
+def _tighten_to_silicon_interior(
+    fov_bgr: Any,
+    box: tuple[int, int, int, int],
+) -> tuple[int, int, int, int]:
+    """Shrink a coarse die box onto the smooth silicon interior to exclude bezel/copper."""
+    import cv2
+    import numpy as np
+
+    x1, y1, x2, y2 = box
+    bw, bh = x2 - x1, y2 - y1
+    roi = fov_bgr[y1:y2, x1:x2]
+    if roi.size == 0 or bw < 20 or bh < 20:
+        return box
+
+    gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+    med = cv2.medianBlur(gray, 5)
+    tex = cv2.GaussianBlur(cv2.absdiff(gray, med), (11, 11), 0)
+    tex_thresh = max(12.0, float(np.percentile(tex, 65)))
+
+    b_ch, _g_ch, r_ch = cv2.split(roi)
+    silicon = (gray > 105) & ((r_ch.astype(np.int16) - b_ch.astype(np.int16)) < 42) & (tex <= tex_thresh)
+
+    col_span = _longest_true_span(silicon.mean(axis=0) >= 0.45)
+    row_span = _longest_true_span(silicon.mean(axis=1) >= 0.45)
+    if col_span is None or row_span is None:
+        return box
+
+    cx1, cx2 = col_span
+    cy1, cy2 = row_span
+    sw, sh = cx2 - cx1, cy2 - cy1
+    if sw < 0.55 * bw or sh < 0.55 * bh:
+        return box
+
+    ix = int(round(sw * 0.03))
+    iy = int(round(sh * 0.03))
+    nx1 = x1 + cx1 + ix
+    ny1 = y1 + cy1 + iy
+    nx2 = x1 + cx2 - ix
+    ny2 = y1 + cy2 - iy
+    if nx2 <= nx1 + 10 or ny2 <= ny1 + 10:
+        return box
+    return (nx1, ny1, nx2, ny2)
+
+
 def detect_4_die_boxes(
     fov_bgr: Any,
 ) -> tuple[dict[str, tuple[int, int, int, int]], dict[str, bool]]:
-    """Detect the 4 rectangular silicon dies (TL, TR, BL, BR) with row-symmetry refinement."""
+    """Detect the 4 rectangular silicon dies (TL, TR, BL, BR) and tighten to interior."""
     import cv2
     import numpy as np
 
@@ -248,6 +309,9 @@ def detect_4_die_boxes(
         ny2 = min(qy2, ny1 + sh)
         if nx2 > nx1 + 10 and ny2 > ny1 + 10:
             boxes[dst_name] = (nx1, ny1, nx2, ny2)
+
+    for name in DIE_ORDER:
+        boxes[name] = _tighten_to_silicon_interior(fov_bgr, boxes[name])
 
     return boxes, used_fallback
 
@@ -480,7 +544,7 @@ def summarize_thresholds(
 
 
 # ---------------------------------------------------------------------------
-# v3 Hybrid AOI Engine (PatchCore + CIELAB + Frozen DINOv2)
+# v4 Hybrid AOI Engine (Interior-Masked 24x24 PatchCore + CIELAB + DINOv2)
 # ---------------------------------------------------------------------------
 
 def _load_aoi_backbones(
@@ -499,8 +563,40 @@ def _load_aoi_backbones(
     return patch_backbone, dino_backbone
 
 
-def _extract_patch_grid(patch_backbone: Any, dies_rgb: Sequence[Any], device: Any) -> Any:
-    """Return L2-normalized [N, 16, 16, 1536] patch features for one die position."""
+def _compute_interior_valid_mask(
+    dies_rgb: Sequence[Any],
+    grid_size: int = 24,
+    border_cells: int = 2,
+) -> Any:
+    """Return [N, grid_size, grid_size] float32 mask excluding border/bezel/copper cells."""
+    import cv2
+    import numpy as np
+
+    base_mask = np.zeros((grid_size, grid_size), dtype=bool)
+    if border_cells > 0 and 2 * border_cells < grid_size:
+        base_mask[border_cells:-border_cells, border_cells:-border_cells] = True
+    else:
+        base_mask[:, :] = True
+
+    masks = []
+    for img in dies_rgb:
+        small = cv2.resize(img, (grid_size, grid_size), interpolation=cv2.INTER_AREA)
+        gray = small.mean(axis=-1)
+        r_minus_b = small[..., 0].astype(np.int16) - small[..., 2].astype(np.int16)
+        valid = base_mask & (gray >= 65.0) & (r_minus_b <= 38)
+        if int(valid.sum()) < 20:
+            valid = base_mask
+        masks.append(valid.astype(np.float32))
+    return np.stack(masks, axis=0)
+
+
+def _extract_patch_grid(
+    patch_backbone: Any,
+    dies_rgb: Sequence[Any],
+    device: Any,
+    grid_size: int = 24,
+) -> Any:
+    """Return L2-normalized [N, grid_size, grid_size, 1536] patch features."""
     import torch
     import torch.nn.functional as F
 
@@ -514,20 +610,20 @@ def _extract_patch_grid(patch_backbone: Any, dies_rgb: Sequence[Any], device: An
             f3_up = F.interpolate(f3, size=f2.shape[-2:], mode="bilinear", align_corners=False)
             cat = torch.cat([f2, f3_up], dim=1)
             pooled = F.avg_pool2d(cat, kernel_size=3, stride=1, padding=1)
-            grid = F.adaptive_avg_pool2d(pooled, (16, 16)).permute(0, 2, 3, 1)
+            grid = F.adaptive_avg_pool2d(pooled, (grid_size, grid_size)).permute(0, 2, 3, 1)
             grid = F.normalize(grid, dim=-1)
             feats_list.append(grid.float().cpu())
     return torch.cat(feats_list, dim=0)
 
 
-def _extract_lab_grid(dies_rgb: Sequence[Any]) -> Any:
-    """Return [N, 16, 16, 3] float32 CIELAB grids."""
+def _extract_lab_grid(dies_rgb: Sequence[Any], grid_size: int = 24) -> Any:
+    """Return [N, grid_size, grid_size, 3] float32 CIELAB grids."""
     import cv2
     import numpy as np
 
     labs = []
     for img in dies_rgb:
-        small = cv2.resize(img, (16, 16), interpolation=cv2.INTER_AREA)
+        small = cv2.resize(img, (grid_size, grid_size), interpolation=cv2.INTER_AREA)
         lab = cv2.cvtColor(small, cv2.COLOR_RGB2LAB).astype(np.float32)
         labs.append(lab)
     return np.stack(labs, axis=0)
@@ -559,8 +655,11 @@ def _score_patch_grid(
     good_bank: Any,
     device: Any,
     exclude_self_indices: Sequence[int] | None = None,
+    valid_mask: Any = None,
+    radius: int = 2,
+    top_k: int = 8,
 ) -> tuple[Any, Any]:
-    """Compute 3x3 neighborhood PatchCore cosine anomaly maps [B, 16, 16] and top-5% scalar."""
+    """Compute (2*radius+1)^2 neighborhood PatchCore cosine anomaly maps & top-k scalar."""
     import torch
 
     t = test_grid.to(device)
@@ -568,10 +667,11 @@ def _score_patch_grid(
     batch_sz, gh, gw, _ = t.shape
     max_sim = torch.full((batch_sz, gh, gw), -1.0, device=device, dtype=t.dtype)
 
-    for dr in (-1, 0, 1):
+    shifts = range(-radius, radius + 1)
+    for dr in shifts:
         rt = slice(max(0, -dr), gh - max(0, dr))
         rb = slice(max(0, dr), gh - max(0, -dr))
-        for dc in (-1, 0, 1):
+        for dc in shifts:
             ct = slice(max(0, -dc), gw - max(0, dc))
             cb = slice(max(0, dc), gw - max(0, -dc))
             sim = torch.einsum("brcd,nrcd->bnrc", t[:, rt, ct, :], b[:, rb, cb, :])
@@ -582,9 +682,13 @@ def _score_patch_grid(
             max_sim[:, rt, ct] = torch.maximum(max_sim[:, rt, ct], shift_max)
 
     dist_map = (1.0 - max_sim).clamp(min=0.0)
+    if valid_mask is not None:
+        m = torch.as_tensor(valid_mask, device=device, dtype=dist_map.dtype)
+        dist_map = dist_map * m
+
     flat = dist_map.reshape(batch_sz, -1)
-    top_k = max(1, int(round(0.05 * flat.shape[1])))
-    scores = flat.topk(top_k, dim=1).values.mean(dim=1)
+    k = min(top_k, flat.shape[1])
+    scores = flat.topk(k, dim=1).values.mean(dim=1)
     return dist_map.cpu(), scores.cpu()
 
 
@@ -592,8 +696,10 @@ def _score_lab_grid(
     test_lab: Any,
     good_lab_bank: Any,
     exclude_self_indices: Sequence[int] | None = None,
+    valid_mask: Any = None,
+    top_k: int = 8,
 ) -> tuple[Any, Any]:
-    """Compute standardized CIELAB deviation maps [B, 16, 16] and top-5% scalar."""
+    """Compute standardized CIELAB deviation maps and top-k scalar."""
     import numpy as np
 
     n_good = good_lab_bank.shape[0]
@@ -615,9 +721,12 @@ def _score_lab_grid(
             z_list.append(z_i)
         z = np.stack(z_list, axis=0)
 
+    if valid_mask is not None:
+        z = z * np.asarray(valid_mask, dtype=np.float32)
+
     flat = z.reshape(z.shape[0], -1)
-    top_k = max(1, int(round(0.05 * flat.shape[1])))
-    idx = np.argpartition(flat, -top_k, axis=1)[:, -top_k:]
+    k = min(top_k, flat.shape[1])
+    idx = np.argpartition(flat, -k, axis=1)[:, -k:]
     scores = np.take_along_axis(flat, idx, axis=1).mean(axis=1)
     return z.astype(np.float32), scores.astype(np.float32)
 
@@ -635,13 +744,16 @@ def train_aoi_v3(
     patch_model_name: str = "wide_resnet50_2",
     dino_model_name: str = "vit_small_patch14_dinov2.lvd142m",
     die_size: int = 256,
+    grid_size: int = 24,
+    border_cells: int = 2,
+    patch_radius: int = 2,
     n_splits: int = 5,
     seed: int = 42,
     min_threshold: float = 0.25,
     max_threshold: float = 0.90,
     beta: float = 1.2,
 ) -> dict[str, Any]:
-    """Train & evaluate Hybrid AOI v3 (Position-Aware PatchCore + CIELAB + Frozen DINOv2)."""
+    """Train & evaluate Hybrid AOI v4 (Interior-Masked 24x24 PatchCore + CIELAB + DINOv2)."""
     import numpy as np
     import torch
     from sklearn.linear_model import LogisticRegression
@@ -654,25 +766,38 @@ def train_aoi_v3(
     out_path.mkdir(parents=True, exist_ok=True)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    print(f"Extracting 4-die crops ({die_size}x{die_size}) for {len(records)} clean modules...")
+    print(
+        f"Extracting 4-die crops ({die_size}x{die_size}, grid={grid_size}x{grid_size}) "
+        f"for {len(records)} clean modules..."
+    )
     dies_by_pos: dict[str, list[Any]] = {name: [] for name in DIE_ORDER}
     for rec in records:
         dies = extract_4_dies_rgb(rec["path"], die_size=die_size)
         for name in DIE_ORDER:
             dies_by_pos[name].append(dies[name])
 
+    valid_masks = {
+        name: _compute_interior_valid_mask(
+            dies_by_pos[name], grid_size=grid_size, border_cells=border_cells
+        )
+        for name in DIE_ORDER
+    }
+
     patch_backbone, dino_backbone = _load_aoi_backbones(patch_model_name, dino_model_name, device)
 
     patch_feats = {
-        name: _extract_patch_grid(patch_backbone, dies_by_pos[name], device)
+        name: _extract_patch_grid(patch_backbone, dies_by_pos[name], device, grid_size=grid_size)
         for name in DIE_ORDER
     }
-    lab_grids = {name: _extract_lab_grid(dies_by_pos[name]) for name in DIE_ORDER}
+    lab_grids = {
+        name: _extract_lab_grid(dies_by_pos[name], grid_size=grid_size)
+        for name in DIE_ORDER
+    }
     dino_per_die = [
         _extract_dino_embeddings(dino_backbone, dies_by_pos[name], device)
         for name in DIE_ORDER
     ]
-    dino_feats = torch.cat(dino_per_die, dim=1).numpy()  # [N, 1536]
+    dino_feats = torch.cat(dino_per_die, dim=1).numpy()
 
     labels = np.array([r["label"] for r in records], dtype=np.int64)
     skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed)
@@ -687,13 +812,28 @@ def train_aoi_v3(
         val_idx_list = [int(i) for i in val_idx]
         loo_indices = list(range(len(train_good_idx)))
 
-        # A. Position-Aware PatchCore (GOOD-only + unbiased LOO calibration on train GOOD)
+        # A. Interior-Masked Position-Aware PatchCore
         train_good_patch_scores = []
         val_patch_scores = []
         for name in DIE_ORDER:
             bank = patch_feats[name][train_good_idx]
-            _, tr_s = _score_patch_grid(bank, bank, device, exclude_self_indices=loo_indices)
-            _, va_s = _score_patch_grid(patch_feats[name][val_idx_list], bank, device)
+            tr_mask = valid_masks[name][train_good_idx]
+            va_mask = valid_masks[name][val_idx_list]
+            _, tr_s = _score_patch_grid(
+                bank,
+                bank,
+                device,
+                exclude_self_indices=loo_indices,
+                valid_mask=tr_mask,
+                radius=patch_radius,
+            )
+            _, va_s = _score_patch_grid(
+                patch_feats[name][val_idx_list],
+                bank,
+                device,
+                valid_mask=va_mask,
+                radius=patch_radius,
+            )
             train_good_patch_scores.append(tr_s.numpy())
             val_patch_scores.append(va_s.numpy())
         tr_patch_raw = np.max(np.stack(train_good_patch_scores, axis=1), axis=1)
@@ -702,13 +842,19 @@ def train_aoi_v3(
             va_patch_raw, float(tr_patch_raw.mean()), float(tr_patch_raw.std())
         )
 
-        # B. Position-Aware CIELAB Discoloration
+        # B. Interior-Masked Position-Aware CIELAB Discoloration
         train_good_lab_scores = []
         val_lab_scores = []
         for name in DIE_ORDER:
             lab_bank = lab_grids[name][train_good_idx]
-            _, tr_l = _score_lab_grid(lab_bank, lab_bank, exclude_self_indices=loo_indices)
-            _, va_l = _score_lab_grid(lab_grids[name][val_idx_list], lab_bank)
+            tr_mask = valid_masks[name][train_good_idx]
+            va_mask = valid_masks[name][val_idx_list]
+            _, tr_l = _score_lab_grid(
+                lab_bank, lab_bank, exclude_self_indices=loo_indices, valid_mask=tr_mask
+            )
+            _, va_l = _score_lab_grid(
+                lab_grids[name][val_idx_list], lab_bank, valid_mask=va_mask
+            )
             train_good_lab_scores.append(tr_l)
             val_lab_scores.append(va_l)
         tr_lab_raw = np.max(np.stack(train_good_lab_scores, axis=1), axis=1)
@@ -725,39 +871,42 @@ def train_aoi_v3(
         clf.fit(x_tr, labels[train_idx])
         oof_dino[val_idx_list] = clf.predict_proba(x_va)[:, 1].astype(np.float32)
 
-        f_hyb = 0.45 * oof_patch[val_idx_list] + 0.15 * oof_lab[val_idx_list] + 0.40 * oof_dino[val_idx_list]
+        f_pd = 0.65 * oof_patch[val_idx_list] + 0.35 * oof_dino[val_idx_list]
+        f_hyb = 0.55 * oof_patch[val_idx_list] + 0.15 * oof_lab[val_idx_list] + 0.30 * oof_dino[val_idx_list]
         fold_aurocs.append(
             {
                 "fold": fold,
                 "patchcore": float(roc_auc_score(labels[val_idx_list], oof_patch[val_idx_list])),
                 "cielab": float(roc_auc_score(labels[val_idx_list], oof_lab[val_idx_list])),
                 "dinov2": float(roc_auc_score(labels[val_idx_list], oof_dino[val_idx_list])),
+                "patch_dino": float(roc_auc_score(labels[val_idx_list], f_pd)),
                 "hybrid": float(roc_auc_score(labels[val_idx_list], f_hyb)),
             }
         )
         print(
             f"[Fold {fold}] AUROC -> PatchCore={fold_aurocs[-1]['patchcore']:.4f} | "
             f"CIELAB={fold_aurocs[-1]['cielab']:.4f} | DINOv2={fold_aurocs[-1]['dinov2']:.4f} | "
-            f"Hybrid={fold_aurocs[-1]['hybrid']:.4f}"
+            f"Patch+DINO={fold_aurocs[-1]['patch_dino']:.4f} | Hybrid={fold_aurocs[-1]['hybrid']:.4f}"
         )
 
-    oof_hybrid = (0.45 * oof_patch + 0.15 * oof_lab + 0.40 * oof_dino).astype(np.float32)
+    oof_patch_dino = (0.65 * oof_patch + 0.35 * oof_dino).astype(np.float32)
+    oof_hybrid = (0.55 * oof_patch + 0.15 * oof_lab + 0.30 * oof_dino).astype(np.float32)
+    candidates_map = {
+        "patchcore": oof_patch,
+        "cielab": oof_lab,
+        "dinov2": oof_dino,
+        "patch_dino": oof_patch_dino,
+        "hybrid": oof_hybrid,
+    }
     component_aurocs = {
-        "patchcore": float(roc_auc_score(labels, oof_patch)),
-        "cielab": float(roc_auc_score(labels, oof_lab)),
-        "dinov2": float(roc_auc_score(labels, oof_dino)),
-        "hybrid": float(roc_auc_score(labels, oof_hybrid)),
+        name: float(roc_auc_score(labels, probs))
+        for name, probs in candidates_map.items()
     }
 
-    selected_mode = "hybrid"
-    oof_final = oof_hybrid
-    for cand_name, cand_probs in (("patchcore", oof_patch), ("dinov2", oof_dino)):
-        if component_aurocs[cand_name] > component_aurocs["hybrid"] + 0.03:
-            if component_aurocs[cand_name] >= component_aurocs.get(selected_mode, -1.0):
-                selected_mode = cand_name
-                oof_final = cand_probs
-
+    selected_mode = max(component_aurocs, key=component_aurocs.get)
+    oof_final = candidates_map[selected_mode]
     selected_auroc = component_aurocs[selected_mode]
+
     threshold = _calibrate_threshold(
         labels.tolist(),
         oof_final.tolist(),
@@ -793,14 +942,24 @@ def train_aoi_v3(
     lab_good_scores = []
     for name in DIE_ORDER:
         p_bank = patch_feats[name][all_good_idx]
+        g_mask = valid_masks[name][all_good_idx]
         patch_banks[name] = p_bank.half()
-        _, p_s = _score_patch_grid(p_bank, p_bank, device, exclude_self_indices=all_loo)
+        _, p_s = _score_patch_grid(
+            p_bank,
+            p_bank,
+            device,
+            exclude_self_indices=all_loo,
+            valid_mask=g_mask,
+            radius=patch_radius,
+        )
         patch_good_scores.append(p_s.numpy())
 
         l_bank = lab_grids[name][all_good_idx]
         lab_mu[name] = torch.from_numpy(l_bank.mean(axis=0))
         lab_sigma[name] = torch.from_numpy(l_bank.std(axis=0))
-        _, l_s = _score_lab_grid(l_bank, l_bank, exclude_self_indices=all_loo)
+        _, l_s = _score_lab_grid(
+            l_bank, l_bank, exclude_self_indices=all_loo, valid_mask=g_mask
+        )
         lab_good_scores.append(l_s)
 
     full_patch_raw = np.max(np.stack(patch_good_scores, axis=1), axis=1)
@@ -826,14 +985,26 @@ def train_aoi_v3(
     }
     torch.save(state_dict, out_path / "aoi_v3_state.pt")
 
+    candidate_weights = {
+        "patchcore": {"patchcore": 1.0, "cielab": 0.0, "dinov2": 0.0},
+        "cielab": {"patchcore": 0.0, "cielab": 1.0, "dinov2": 0.0},
+        "dinov2": {"patchcore": 0.0, "cielab": 0.0, "dinov2": 1.0},
+        "patch_dino": {"patchcore": 0.65, "cielab": 0.0, "dinov2": 0.35},
+        "hybrid": {"patchcore": 0.55, "cielab": 0.15, "dinov2": 0.30},
+    }
+
     metadata = {
-        "version": 3,
+        "version": 4,
         "patch_model_name": patch_model_name,
         "dino_model_name": dino_model_name,
         "die_size": die_size,
+        "grid_size": grid_size,
+        "border_cells": border_cells,
+        "patch_radius": patch_radius,
         "n_splits": n_splits,
         "selected_mode": selected_mode,
-        "fusion_weights": {"patchcore": 0.45, "cielab": 0.15, "dinov2": 0.40},
+        "candidate_weights": candidate_weights,
+        "fusion_weights": candidate_weights["hybrid"],
         "threshold": threshold,
         "min_threshold": min_threshold,
         "max_threshold": max_threshold,
@@ -845,7 +1016,7 @@ def train_aoi_v3(
     }
     (out_path / "metadata.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
 
-    print("\nOOF AUROC Summary:")
+    print("\nOOF AUROC Summary (v4):")
     for k, v in component_aurocs.items():
         mark = "  <-- SELECTED" if k == selected_mode else ""
         print(f"  - {k:10s}: {v:.4f}{mark}")
@@ -864,20 +1035,18 @@ def train_aoi_v3(
     return {
         "metadata": metadata,
         "oof_probs": oof_final,
-        "oof_component_probs": {
-            "patchcore": oof_patch,
-            "cielab": oof_lab,
-            "dinov2": oof_dino,
-            "hybrid": oof_hybrid,
-        },
+        "oof_component_probs": candidates_map,
         "oof_labels": labels,
         "oof_errors": {"fn": fn_errors, "fp": fp_errors},
         "records": records,
     }
 
 
+train_aoi_v4 = train_aoi_v3
+
+
 class DieAOIInspector:
-    """Hybrid AOI v3 inference, NG quarantine, and per-die PatchCore anomaly visualization."""
+    """Hybrid AOI v3/v4 inference, NG quarantine, and per-die PatchCore visualization."""
 
     def __init__(self, model_dir: str | Path) -> None:
         import torch
@@ -886,13 +1055,25 @@ class DieAOIInspector:
         meta_path = self.model_dir / "metadata.json"
         state_path = self.model_dir / "aoi_v3_state.pt"
         if not meta_path.is_file() or not state_path.is_file():
-            raise FileNotFoundError(f"v3 artifacts not found in {self.model_dir}")
+            raise FileNotFoundError(f"AOI artifacts not found in {self.model_dir}")
 
         self.metadata = json.loads(meta_path.read_text(encoding="utf-8"))
         self.die_size = int(self.metadata["die_size"])
+        self.grid_size = int(self.metadata.get("grid_size", 16))
+        self.border_cells = int(self.metadata.get("border_cells", 0))
+        self.patch_radius = int(self.metadata.get("patch_radius", 1))
         self.selected_mode = self.metadata.get("selected_mode", "hybrid")
-        self.weights = self.metadata.get(
-            "fusion_weights", {"patchcore": 0.45, "cielab": 0.15, "dinov2": 0.40}
+        self.candidate_weights = self.metadata.get(
+            "candidate_weights",
+            {
+                "patchcore": {"patchcore": 1.0, "cielab": 0.0, "dinov2": 0.0},
+                "cielab": {"patchcore": 0.0, "cielab": 1.0, "dinov2": 0.0},
+                "dinov2": {"patchcore": 0.0, "cielab": 0.0, "dinov2": 1.0},
+                "patch_dino": {"patchcore": 0.65, "cielab": 0.0, "dinov2": 0.35},
+                "hybrid": self.metadata.get(
+                    "fusion_weights", {"patchcore": 0.55, "cielab": 0.15, "dinov2": 0.30}
+                ),
+            },
         )
         self.default_threshold = float(self.metadata["threshold"])
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -925,25 +1106,45 @@ class DieAOIInspector:
 
         for name in DIE_ORDER:
             die_rgb = dies[name]
-            p_feat = _extract_patch_grid(self.patch_backbone, [die_rgb], self.device)
+            v_mask = (
+                _compute_interior_valid_mask(
+                    [die_rgb], grid_size=self.grid_size, border_cells=self.border_cells
+                )
+                if self.border_cells > 0
+                else None
+            )
+
+            p_feat = _extract_patch_grid(
+                self.patch_backbone, [die_rgb], self.device, grid_size=self.grid_size
+            )
             p_bank = self.state["patch_banks"][name].float()
-            p_map, p_s = _score_patch_grid(p_feat, p_bank, self.device)
+            p_map, p_s = _score_patch_grid(
+                p_feat,
+                p_bank,
+                self.device,
+                valid_mask=v_mask,
+                radius=self.patch_radius,
+            )
             patch_scores_per_die[name] = float(p_s.item())
 
-            lab_arr = _extract_lab_grid([die_rgb])
+            lab_arr = _extract_lab_grid([die_rgb], grid_size=self.grid_size)
             mu_l = self.state["lab_mu"][name].numpy()[None, ...]
             sig_l = self.state["lab_sigma"][name].numpy()[None, ...]
             l_map = np.sqrt((((lab_arr - mu_l) / (sig_l + 4.0)) ** 2).mean(axis=-1))
+            if v_mask is not None:
+                l_map = l_map * v_mask
             flat_l = l_map.reshape(-1)
-            top_k = max(1, int(round(0.05 * flat_l.size)))
+            top_k = min(8, flat_l.size)
             l_s = float(np.partition(flat_l, -top_k)[-top_k:].mean())
             lab_scores_per_die[name] = l_s
 
-            # Combine normalized spatial PatchCore + CIELAB map for heatmap display
             pm = p_map[0].numpy()
             pm_norm = np.clip((pm - p_mu) / max(p_std * 3.0, 0.08), 0.0, 1.0)
             lm_norm = np.clip((l_map[0] - l_mu_g) / max(l_std_g * 3.0, 1.0), 0.0, 1.0)
-            die_maps[name] = (0.75 * pm_norm + 0.25 * lm_norm).astype(np.float32)
+            d_map = 0.75 * pm_norm + 0.25 * lm_norm
+            if v_mask is not None:
+                d_map = d_map * v_mask[0]
+            die_maps[name] = d_map.astype(np.float32)
 
             dino_vecs.append(_extract_dino_embeddings(self.dino_backbone, [die_rgb], self.device)[0])
 
@@ -960,17 +1161,11 @@ class DieAOIInspector:
         )
         p_dino = 1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, logit))))
 
-        p_hybrid = (
-            self.weights["patchcore"] * p_patch
-            + self.weights["cielab"] * p_lab
-            + self.weights["dinov2"] * p_dino
-        )
-
         mode_probs = {
-            "patchcore": p_patch,
-            "cielab": p_lab,
-            "dinov2": p_dino,
-            "hybrid": p_hybrid,
+            name: float(
+                w["patchcore"] * p_patch + w["cielab"] * p_lab + w["dinov2"] * p_dino
+            )
+            for name, w in self.candidate_weights.items()
         }
         ng_prob = float(mode_probs[self.selected_mode])
         is_ng = ng_prob >= thresh
@@ -1242,9 +1437,6 @@ def train_kfold(
     )
     oof_preds = (oof_probs >= threshold).astype(int)
     cm = confusion_matrix(labels, oof_preds).tolist()
-    cls_report = classification_report(
-        labels, oof_preds, target_names=["GOOD", "NG"], digits=4, zero_division=0
-    )
 
     fn_errors = [
         {"filename": records[i]["filename"], "oof_prob": float(oof_probs[i])}
